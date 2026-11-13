@@ -515,6 +515,31 @@ but the SUBSCRIBER loggers are dead in workers:
   + `Write fragment ...` + `Completed 200 OK in 248ms`; warm request
   `Completed 200 OK in 23ms` (outer fragment hit). Shim spec suite green
   (882 runs, 0 failures; +7 new fallback_builder specs).
+  Fragment COUNT verified against stock main-mode Rails (2026-11-14):
+  with `solid_cache_entries` TRUNCATEd, a true-cold request logs the SAME
+  12 fragment lines from a kino `:ractor` worker as stock main
+  (1 outer Read miss + 5 card Reads miss + 5 card Writes + 1 outer Write
+  + "Rendered collection of posts/_card.html.erb [5 times]"), the warm
+  request logs exactly 1 outer Read (hit), and both leave 7 store entries
+  (1 outer + 5 cards + 1 total_count). HTML carries all 5 cards in both.
+
+- **[ENV NOTE — TWO postgres servers on 5432 (found 2026-11-14, fragment
+  count verification)]** The app (database.yml `host: 127.0.0.1`) talks to
+  the HOST Homebrew postgres (`postgresql@18`, pid `postgres -D
+  /opt/homebrew/var/postgresql@18`, binds 127.0.0.1:5432 + [::1]:5432) — NOT
+  the docker container `postgresql_docker_image-postgres-1`, which publishes
+  `*:5432` but loses every localhost connection to the host's more-specific
+  binds. Consequence: `docker exec ... psql` reads/writes a DIFFERENT
+  database than the app — cache truncates and SELECTs against the docker
+  instance silently no-op'd during the fragment verification and made cold
+  runs look warm (and vice versa). Both servers hold the same 23 seeded
+  posts (docker is a stale copy; zero active connections on it as of this
+  note). ALWAYS verify DB state with `psql -h 127.0.0.1 -U dev -d
+  ractor_rails_shim_test_app_prod` on the host. If the docker instance is
+  confirmed unused by other projects, stopping it (`docker update --restart=no
+  postgresql_docker_image-postgres-1 && docker stop ...`) removes the
+  footgun; the alternative (stop Homebrew postgres) would flip localhost
+  traffic to the docker copy — not what the current data layout expects.
 
 - **[INVESTIGATE — RESOLVED 2026-11-14, false alarm]** Frozen-graph probe
   routes 404: the 404s were my test path error — the probes live under
