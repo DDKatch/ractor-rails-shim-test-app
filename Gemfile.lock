@@ -1,6 +1,6 @@
 GIT
   remote: https://github.com/DDKatch/ractor-rails-shim.git
-  revision: df4f2bfadaa77fb365c2f4c8abd02421e0dba171
+  revision: 678ac02
   branch: main
   specs:
     ractor-rails-shim (0.6.1)

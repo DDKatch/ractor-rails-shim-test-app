@@ -522,6 +522,17 @@ but the SUBSCRIBER loggers are dead in workers:
   + "Rendered collection of posts/_card.html.erb [5 times]"), the warm
   request logs exactly 1 outer Read (hit), and both leave 7 store entries
   (1 outer + 5 cards + 1 total_count). HTML carries all 5 cards in both.
+  Follow-up from the count verification: the `Completed` line's
+  `(N queries, M cached)` summary showed workers at `0 cached` where
+  stock main showed `6 cached` — the shim's nil-safe `run_callbacks`
+  skips the Executor callback chains in workers (nil `__callbacks`),
+  which carried down AR's per-request QueryCache executor hook. Fixed in
+  the shim (`_install_ar_query_cache_patch`, 678ac02): `Executor#run!/
+  complete!` run `QueryCache::ExecutorHooks.run/complete` directly in
+  workers; kino re-verified `(27 queries, 6 cached)` cold /
+  `(4 queries, 0 cached)` warm — stock-identical. `/query_cache_probe`
+  added for the wiring state. Shim spec suite: 888 runs, 0 failures
+  (+6 new ar_query_cache_patch specs).
 
 - **[ENV NOTE — TWO postgres servers on 5432 (found 2026-11-14, fragment
   count verification)]** The app (database.yml `host: 127.0.0.1`) talks to
