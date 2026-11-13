@@ -532,7 +532,12 @@ but the SUBSCRIBER loggers are dead in workers:
   workers; kino re-verified `(27 queries, 6 cached)` cold /
   `(4 queries, 0 cached)` warm — stock-identical. `/query_cache_probe`
   added for the wiring state. Shim spec suite: 888 runs, 0 failures
-  (+6 new ar_query_cache_patch specs).
+  (+6 new ar_query_cache_patch specs). HTML CONTENT of the fragments
+  verified the same day: cold/warm/stock/kino pages byte-identical
+  (6089 bytes; the layout's per-request csrf-token meta line is the only
+  raw diff), and touching a post busts correctly — only that card's key
+  misses, the page shows the edited title immediately, and the warm page
+  serves it from the re-cached fragment (no stale HTML).
 
 - **[ENV NOTE — TWO postgres servers on 5432 (found 2026-11-14, fragment
   count verification)]** The app (database.yml `host: 127.0.0.1`) talks to
