@@ -26,6 +26,7 @@ Rails.application.routes.draw do
   get "/du_diag", to: "stats#du_diag"
   get "/svc_diag", to: "stats#svc_diag"
   get "/solid_cache_probe", to: "stats#solid_cache_probe"
+  get "/query_cache_probe", to: "stats#query_cache_probe"
   get "/encrypted_storage_probe", to: "stats#encrypted_storage_probe"
   get "/solid_queue_probe", to: "stats#solid_queue_probe"
 get "/assoc_probe", to: "stats#assoc_probe"

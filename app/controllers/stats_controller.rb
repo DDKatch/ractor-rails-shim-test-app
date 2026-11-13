@@ -269,6 +269,35 @@ class StatsController < ApplicationController
     }, status: 500
   end
 
+  # QueryCache diagnosis (2026-11-14): the worker's `Completed` line reports
+  # `(27 queries, 0 cached)` where stock main reports `(27 queries, 6 cached)`
+  # — the per-request AR query cache is not engaging in worker Ractors.
+  # Dumps the pool/connection query-cache wiring at request time and runs two
+  # identical COUNTs to observe whether the second is served from the cache.
+  def query_cache_probe
+    pool = ActiveRecord::Base.connection_pool
+    conn = ActiveRecord::Base.connection
+    c1 = User.count
+    c2 = User.count
+    render json: {
+      pool_query_cache_enabled: pool.query_cache_enabled,
+      conn_query_cache_enabled: (conn.query_cache_enabled rescue "err: #{$!.message}"),
+      conn_query_cache_class: (conn.query_cache.class.name rescue "err: #{$!.message}"),
+      conn_store_is_pool_store: (conn.query_cache.equal?(pool.query_cache) rescue "err: #{$!.message}"),
+      ies_context_class: ActiveSupport::IsolatedExecutionState.context.class.name,
+      pool_class: pool.class.name,
+      count1: c1,
+      count2: c2,
+      main_ractor: Ractor.main?,
+      ractor_id: Ractor.current.object_id
+    }
+  rescue => e
+    render json: {
+      error: "#{e.class}: #{e.message}",
+      backtrace: e.backtrace.first(5)
+    }, status: 500
+  end
+
   # Probe for the REAL production cache store in a worker Ractor (TODO #27):
   # the kino runs production semantics with :solid_cache_store (DB-backed),
   # so a worker-side Rails.cache.fetch MISS+HIT must land in (and be served
