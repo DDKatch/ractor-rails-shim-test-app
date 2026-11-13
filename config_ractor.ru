@@ -115,13 +115,20 @@ if mode == :ractor
   # The shim deep-freezes the logger (incl. its SimpleFormatter), so the
   # logging/exception middlewares raise FrozenError while trying to log a worker
   # exception — masking the real error (and crashing the first request in prod).
-  # Drop them so worker exceptions propagate to kino's error handling. The
-  # shim's WorkerApp already surfaces a 555 + backtrace for unhandled worker
-  # errors; kino logs those itself.
-  Rails.application.config.middleware.delete(ActionDispatch::ShowExceptions) rescue nil
-  Rails.application.config.middleware.delete(ActionDispatch::DebugExceptions) rescue nil
-  Rails.application.config.middleware.delete(Rails::Rack::Logger) rescue nil
-  Rails.application.config.middleware.delete(Rails::Rack::SilenceRequest) rescue nil
+  # NOTE (2026-11-14): the middleware deletes below were removed. They were
+  # NO-OPS: the real stack is built by the :build_middleware_stack finisher
+  # DURING initialize! (railties finisher.rb:56), and config.middleware is a
+  # MiddlewareStackProxy whose queued operations are applied only by
+  # merge_into at stack-build time — deletes queued after initialize! never
+  # ran. Workers run the FULL default stack, which is now desirable anyway:
+  # with the worker subscriber-logging fixes (shim base_logger + notifier
+  # replay) workers emit Started/Processing/SQL/Completed lines, and the
+  # old shim 0.5.x-era FrozenError these deletes were written against no
+  # longer occurs.
+  # Rails.application.config.middleware.delete(ActionDispatch::ShowExceptions) rescue nil
+  # Rails.application.config.middleware.delete(ActionDispatch::DebugExceptions) rescue nil
+  # Rails.application.config.middleware.delete(Rails::Rack::Logger) rescue nil
+  # Rails.application.config.middleware.delete(Rails::Rack::SilenceRequest) rescue nil
 
   # Eager-load ALL app subdirectories so every controller/model is defined (and
   # thus present in AbstractController::Base.descendants) BEFORE the shim builds
