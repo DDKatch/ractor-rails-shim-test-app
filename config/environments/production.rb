@@ -81,6 +81,12 @@ Rails.application.configure do
   # Replace the default in-process memory cache store with a durable alternative.
   config.cache_store = :solid_cache_store
 
+  # Rails defaults this to false (abstract_controller/caching.rb) — without it
+  # ActionController::LogSubscriber#write_fragment/read_fragment return early
+  # and "Write/Read fragment ..." lines never appear (in main-mode Rails too).
+  # Enabled so the kino exercises the fragment-log path in workers as well.
+  config.action_controller.enable_fragment_cache_logging = true
+
   # Enable locale fallbacks for I18n (makes lookups for any locale fall back to
   # the I18n.default_locale when a translation cannot be found).
   config.i18n.fallbacks = true
