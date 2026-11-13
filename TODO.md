@@ -379,6 +379,172 @@ row, tick it here, note the evidence (test file / probe status).
 - **Browser-based system tests** (#56) — rack_test only; wiring
   selenium + real browser is orthogonal to Ractors.
 
+## Spinel-lane measurements (from BENCHMARKS_SPINEL.md, 2026-10-31)
+
+- **[MEASURE] `SPINEL_WORKERS` scaling sweep** — the PG lane
+  (`out/spinel_pg/build/bin/blog`, `bench/bench_spinel_pg.sh 3031`):
+  workers 1 → 12 behind the same `ab -c 64 -t 20 -k` protocol, one table in
+  `BENCHMARKS_SPINEL.md`. This is the AOT-lane answer to "does spinel scale
+  the way the kino Ractor count does" (kino -w1/-w5 cells already measured
+  in `bench/results/bench-20261031-181107.json`; spinel numbers: puma
+  5,658 / kino 17,106 columns for reference).
+- **[MEASURE] Re-run GETs on a big table** — the PG control comparisons
+  hold only while the table stays small (clean 50-post seed). After a POST
+  run grows it past ~150k rows, `GET /posts` collapses (ORDER BY without a
+  created_at index, ~470 rps) — mirroring the kino control. An indexed
+  (`created_at`) variant build would separate "DB growth" from "driver"
+  cost; needs a spinel-tree schema edit (index on `posts.created_at`) +
+  rebuild to compare.
+- **[MEASURE] `spin build` phase split** — the ~70 s AOT compile is clang
+  dominated; splitting C-generate vs clang phases via the kept
+  `/tmp/spinel_out_*.c` intermediate (compile it standalone with the same
+  flags) would tell whether the compiler or the C backend owns the minute.
+
+## Worker request logging gap (found 2026-11-14, live kino 0.7.1 + shim 0.6.1 + Rails 8.1.4.1 run)
+
+Live check (`kino -m ractor`, production env): worker-side `Rails.logger`
+WORKS (`Started GET ...` lines from `Rails::Rack::Logger` running inside the
+worker land on stderr via the shim's per-worker BroadcastLogger → `$stderr`),
+but the SUBSCRIBER loggers are dead in workers:
+
+- ❌ `Completed 200 OK in ...` — comes from `ActionController::LogSubscriber`,
+  whose `logger` reads `ActionController::Base.logger` → delegates to
+  `config.logger` (`abstract_controller/logger.rb:12`) → the
+  class_attribute `config` the shim warns about at boot
+  (`could not make attribute #__class_attr_config shareable ... workers will
+  fall back to default or nil`).
+- ❌ `Post Load ...` SQL lines at debug level — same shape:
+  `ActiveRecord::LogSubscriber#logger` reads `ActiveRecord::Base.logger`
+  (`class_attribute :logger`, activerecord/core.rb:21).
+- The shim's `_install_log_subscriber_patch` (patches/active_support.rb:452)
+  only patches the base `ActiveSupport::LogSubscriber.logger` class ivar
+  (`@logger ||= Rails.logger`); the per-concern subclasses OVERRIDE it with
+  their own `def logger; XxxBase.logger; end`, bypassing the patch.
+
+- **[IMPLEMENT — DONE 2026-11-14]** `_install_base_logger_patch` shipped
+  (shim 0.6.1 → Unreleased, `patches/base_logger.rb` + regression spec
+  `spec/base_logger_patch_spec.rb`). But the Base.logger readers turned out
+  to be only ONE of FOUR stacked root causes; all fixed and verified live
+  (kino `:ractor`, debug level, `GET /posts` from a worker — worker stderr now
+  shows `Started` + `Processing by` + `Post Load` SQL +
+  `Completed 200 OK in 384ms (Views: 103.9ms | ActiveRecord: 54.4ms
+  (16 queries, 0 cached) | GC: 6.1ms)`; zero `Could not log` errors):
+  1. **Base.logger readers** (the planned item): worker-side
+     `ActionController::Base.logger` resolved to `nil`, the other Base readers
+     to the frozen no-op BroadcastLogger (measured with a worker probe before
+     the fix). Patch overrides each Base singleton reader/writer — worker →
+     the shim's live per-worker `Rails.logger`, main → original machinery
+     called DIRECTLY (class_attribute namespaced reader / `config.logger`
+     delegate / `@@logger` cvar — NOT `super`: the override replaces the
+     original in the same singleton class, so there is no super target).
+     Targets: ActiveRecord::Base, ActionView::Base, ActionController::Base,
+     ActionMailer::Base, ActiveJob::Base, ActiveStorage (module mattr).
+  2. **Empty worker Fanout** (`_install_notifications_notifier_patch`): the
+     worker `notifier` reader built a FRESH EMPTY Fanout — zero subscribers —
+     so ALL notification-driven lines dispatched to nobody (this, not the
+     readers, was the primary silence mechanism). Worker branch now replays
+     boot-time subscribers from `NOTIFIER_SUBSCRIBER_SNAPSHOT` (frozen
+     shareable `[pattern, monotonic, delegate_name, event_levels]` table):
+     class delegates rebuilt via `klass.new`, MODULE delegates
+     (`ActiveRecord::RuntimeRegistry` — the monotonic `sql.active_record`
+     runtime-accounting subscriber) used directly, LogSubscriber level gating
+     rebuilt as worker-local lambdas. Snapshot captured post-boot at the END
+     of `Installer.dispatch_all_framework_patches` (the notifier patch is
+     NON_DISPATCHED and ran only pre-boot from execution_wrapper, before any
+     subscriber attached). Also: `event_reporter` routed through IES —
+     `StructuredEventSubscriber#silenced?` reads it on EVERY dispatch and the
+     module-ivar read crashed the whole instrument call worker-side.
+  3. **Unfrozen LogSubscriber constants**: `ActiveSupport::LogSubscriber::MODES`
+     / `COLORS` / ANSI color strings + `ActionController::LogSubscriber::INTERNAL_PARAMS`
+     + `ActiveRecord::LogSubscriber::IGNORE_PAYLOAD_NAMES` — worker reads
+     raised `Ractor::IsolationError`, which `LogSubscriber#call` rescues into
+     `Could not log ... event` ERROR lines (that's why the failures were
+     invisible in the earlier kino runs — they were logged as errors, not
+     crashes). Registered via `shareable_constants` in
+     `_install_base_logger_patch`; frozen at prepare/make_app_shareable!.
+  4. Note: kino 0.7.2 now boots this app fine (earlier `UnshareableAppError`
+     observation may have been the Postgres-down episode, not kino).
+  Shim spec suite: 875 runs, 0 failures/0 errors (seed=1). The
+  `framework_patch_dispatch_spec` hardcoded list was extended with
+  `:_install_base_logger_patch` + `:_install_event_reporter_patch`.
+
+- **[DONE — worker `config` resolution + the fragment-cache chain (2026-11-14)]**
+  Follow-up to the subscriber-logging fix. Fragment caching was already
+  functionally WORKING worker-side (`/posts` cold → warm, SolidCache SQL from
+  the worker); the `Read/Write fragment ...` LOG lines were the open gap:
+  1. Rails gates them behind `ActionController::Base.enable_fragment_cache_logging`
+     which DEFAULTS to false even in main-mode Rails
+     (`abstract_controller/caching.rb:45`); the test app enabled it in
+     development.rb only — now also enabled in production.rb.
+  2. With the flag on, the lines stayed absent because the subscriber guard
+     reads `ActionController::Base.config` → the class_attribute `config` →
+     the worker fallback resolved to an EMPTY `InheritableOptions`
+     (probe: `keys: 0`, flag → nil; main resolved the real 17-key config).
+     The real value failed every shareability attempt (boot warned
+     `could not make attribute #__class_attr_config shareable` ~45×).
+  **[IMPLEMENT] — done in the shim**, three rebuild fixes + three follow-up
+  patches exposed once the config became visible (each peeled by live kino
+  runs — the 500s that appeared were worker reads of previously-unreachable
+  code paths):
+  1. `FallbackBuilder.carry_default_proc` — `InheritableOptions#initialize`
+     installs a default_proc whose `self` is the options object itself
+     (`super() { |h, k| @parent._get(k) }`); self-referential, so
+     make_shareable can NEVER pass, and the rebuild carried the proc into the
+     copy, voiding it. Now: carry only already-shareable procs; otherwise
+     flatten the `@parent` chain into the OrderedOptions copy (root-first).
+  2. `_rebuild_copy` shareable-cut — `config[:cache_store]` → Rails.cache →
+     the app graph's `@app` middleware chain cycles blew `MAX_REBUILD_DEPTH`
+     and aborted. Already-shareable subtrees now pass through as shared
+     references (build! runs after the app freeze). Also the proc/lock
+     replacement inside the rebuild no longer voids it on FrozenError (frozen
+     containers can hold already-shareable procs — Deprecation behaviors).
+  3. Result: boot is warning-free (was ~45 warnings), worker
+     `ActionController::Base.config` → `keys: 17, frag: true`.
+  Follow-up patches (exposed by the now-visible config, all verified by kino
+  200s + fragment lines):
+  4. `_install_digestor_patch` — `Digestor.digest` read `@@digest_mutex`
+     (cvar reads forbidden in non-main Ractors) → per-Ractor Mutex in IES;
+     bare constants fully qualified (singleton cref has no lexical nesting).
+  5. `_install_dependency_tracker_patch` — `DependencyTracker@trackers`
+     (module ivar, Concurrent::Map) → shareable snapshot constant
+     `ACTION_VIEW_DEPENDENCY_TRACKERS` + re-snapshot on register/remove.
+  6. `_install_time_zone_offset_patch` — `UTC_OFFSET_WITHOUT_COLON` (a fresh
+     unfrozen String) → registered via `shareable_constants`.
+  End-to-end kino `:ractor` verification: worker logs
+  `Read fragment views/posts/index:...` + 5× `Read fragment views/posts/_card...`
+  + `Write fragment ...` + `Completed 200 OK in 248ms`; warm request
+  `Completed 200 OK in 23ms` (outer fragment hit). Shim spec suite green
+  (882 runs, 0 failures; +7 new fallback_builder specs).
+
+- **[INVESTIGATE — RESOLVED 2026-11-14, false alarm]** Frozen-graph probe
+  routes 404: the 404s were my test path error — the probes live under
+  `scope :features do`, and I curled `/error_probe` + `/config_probe` without
+  the `/features` prefix. With correct paths BOTH serve 200 from worker-0
+  (`/features/error_probe` → `{"handle_ok":true,"record_ok":true}`,
+  `/features/config_probe` → all true except `tagged_logging_ok:false`,
+  `member_diag:"Logger:false"`). No RouteSet issue. Live confirmation of
+  matrix rows 133 (Rails.error in workers) and 134 (no tagged logging in
+  workers).
+- **[INVESTIGATE — RESOLVED 2026-11-14]** `config_ractor.ru` middleware
+  deletions are no-ops — mechanism traced in railties 8.1.4.1 source:
+  1. The real stack is built by the `:build_middleware_stack` finisher
+     initializer DURING `initialize!` (`finisher.rb:56` → `build_middleware_stack`
+     → alias of `Rails::Application#app`, application.rb:556).
+  2. `config.middleware` is a `MiddlewareStackProxy` whose `delete` just
+     appends a lambda to `@delete_operations` (`rails/configuration.rb:70`),
+     applied only by `merge_into` when the stack builds.
+  3. config_ractor.ru queues its deletes AFTER `initialize!` → the lambdas
+     land on a proxy whose `merge_into` already ran → never applied, never
+     raises (so `rescue nil` masks nothing).
+  Consequence: workers run the FULL default stack (Executor, ShowExceptions,
+  DebugExceptions, Rails::Rack::Logger, SilenceRequest) — which with shim
+  0.6.1 WORKS (no FrozenError; the frozen worker logger is a plain
+  BroadcastLogger without TaggedLogging) and is currently the ONLY reason
+  worker-side `Started GET` lines exist. Action: delete the dead block from
+  config_ractor.ru, or move it BEFORE `initialize!` only if the intent is to
+  actually drop those middlewares (note: that would also silence worker
+  Started/exception logging again).
+
 ## Working rules
 
 - Every [CHECK]/[IMPLEMENT] that touches a worker-reachable path gets a
