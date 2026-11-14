@@ -1,5 +1,14 @@
 # frozen_string_literal: true
 
+# Ractor-only: the subprocess boots the app in frozen :ractor mode and
+# dispatches into worker Ractors. kino's :ractor mode is MRI-only — JRuby
+# has no Ractors — so the whole file (and its subprocess boot) is skipped
+# there.
+if defined?(JRUBY_VERSION)
+  warn "ractor_server_test: skipped on JRuby (Ractor-only)"
+  return
+end
+
 # Integration test that exercises the Frozen, shared Ractor graph (kino
 # :ractor mode) through REAL worker Ractors — not the main Ractor.
 #
@@ -236,6 +245,19 @@ if ENV["RACTOR_BOOT_SUBPROCESS"] == "1"
   # them, mirroring production eager_load semantics.
   SolidCable::Message.table_name
 
+  # Mirror config_ractor.ru's :ractor boot: precompute env_config in the MAIN
+  # Ractor so its memoized @app_env_config (secret_key_base / key_generator /
+  # cookie salts) is frozen into the shared graph. Without this a worker
+  # recomputes env_config on its first request and hits
+  # Rails::Railtie::Configuration#@@options (a class variable forbidden
+  # outside the main Ractor) -> Ractor::IsolationError swallowed by
+  # ActionDispatch as an empty session -> the session cookie never decrypts
+  # and the valid-token CSRF comparison fails (422). Also reset the
+  # CachingKeyGenerator memoization the same way the kino boot does, so the
+  # frozen cache is keyed off the final secret_key_base.
+  Rails.application.instance_variable_set(:@key_generators, {})
+  Rails.application.env_config
+
   unless RactorRailsShim.respond_to?(:prepare_for_ractors!)
     warn "ractor-rails-shim not available"
     puts JSON.generate("error" => "ractor-rails-shim not available")
@@ -279,8 +301,17 @@ if ENV["RACTOR_BOOT_SUBPROCESS"] == "1"
   # csrf_meta_tags); with non-remote forms it's a hidden `authenticity_token`
   # field. Check both.
   def self.csrf_token_from(body)
-    body.to_s[/name="authenticity_token"[^>]*value="([^"]*)"/, 1] ||
-      body.to_s[/name="csrf-token"[^>]*content="([^"]*)"/, 1]
+    # META tag FIRST: `<meta name="csrf-token">` carries the GLOBAL session
+    # token, which `valid_authenticity_token?` accepts on ANY action (the
+    # global-token check runs first). The hidden `authenticity_token` inputs
+    # carry PER-FORM tokens bound to that form's action — and a page can
+    # contain OTHER forms before the target one (observed: /posts/new's first
+    # <form> is the sign-out button_to, whose token is bound to
+    # /users/sign_out#delete — extracting it first made the /posts POST fail
+    # the per-form check with 422). Only fall back to a hidden input when the
+    # page has no meta tag.
+    body.to_s[/name="csrf-token"[^>]*content="([^"]*)"/, 1] ||
+      body.to_s[/name="authenticity_token"[^>]*value="([^"]*)"/, 1]
   end
 
   # Frozen default so Ractor.new only ever receives shareable arguments.
@@ -419,6 +450,12 @@ if ENV["RACTOR_BOOT_SUBPROCESS"] == "1"
   #    a CSRF token (proves token ISSUANCE in a worker Ractor).
   pn_status, pn_headers, pn_body = dispatch(app, "GET", "/posts/new", nil, auth_cookie)
   new_token = csrf_token_from(pn_body)
+  # The token-issuing GET writes _csrf_token into the session and returns an
+  # UPDATED session cookie; the token is bound to that session. The POST must
+  # replay THIS cookie, not the sign-in-era one — same trap the form_echo
+  # flow documents below (a stale cookie decrypts to a session without the
+  # fresh _csrf_token, so the valid token is rejected with 422).
+  auth_cookie = session_cookie_from(pn_headers["set-cookie"]) || auth_cookie
 
   # 3b. GET /posts/new UNAUTHENTICATED -> 302 redirect to sign-in. Proves the
   #     `authenticate_user!` before_action actually replays in a worker Ractor
