@@ -386,13 +386,30 @@ def run_matrix_scenario(sc, results)
     ports.each { |p| warmup_ab(p, "/up") }
     ports.each { |p| warmup_ab(p, "/posts_plain") }
 
-    pids = ports.each_with_index.flat_map { |p, i| server_pids(p, spawned[i]) }.uniq
-    r[:mem_cold] = sample_memory(pids)
-    r[:mem_peak] = r[:mem_cold].dup
+    # Common-surface preflight: drive the served surface over HTTP (sign-in
+    # dance, CSRF, verified write) BEFORE measuring, so a row that cannot
+    # serve the app's basic contract never reports throughput numbers.
+    # Runs against EVERY port (every kino process in a multiproc row).
+    # BENCH_MATRIX_SKIP_TESTS=1 bypasses.
+    unless ENV["BENCH_MATRIX_SKIP_TESTS"]
+      puts "  preflight      bench/common_suite.rb against each port..."
+      if ports.all? { |p| system(RbConfig.ruby, "bench/common_suite.rb", "http://127.0.0.1:#{p}") }
+        puts "  preflight      green"
+      else
+        r[:errors][:scenario] = "common-suite preflight red (row aborted)"
+        puts "  preflight      FAILED: #{r[:errors][:scenario]}"
+      end
+    end
 
-    r[:up] = measure_endpoint_ports(ports, "/up")
-    r[:mem_peak] = peak_memory(pids, r[:mem_peak])
-    puts "  /up            rps=#{r[:up][:rps]&.round(1)} p50=#{r[:up][:p50]} p95=#{r[:up][:p95]} p99=#{r[:up][:p99]} failed=#{r[:up][:failed]}"
+    unless r[:errors][:scenario]
+      pids = ports.each_with_index.flat_map { |p, i| server_pids(p, spawned[i]) }.uniq
+      r[:mem_cold] = sample_memory(pids)
+      r[:mem_peak] = r[:mem_cold].dup
+
+      r[:up] = measure_endpoint_ports(ports, "/up")
+      r[:mem_peak] = peak_memory(pids, r[:mem_peak])
+      puts "  /up            rps=#{r[:up][:rps]&.round(1)} p50=#{r[:up][:p50]} p95=#{r[:up][:p95]} p99=#{r[:up][:p99]} failed=#{r[:up][:failed]}"
+    end
   rescue StandardError => e
     r[:errors][:up] = "#{e.class}: #{e.message}"
     puts "  /up            FAILED: #{r[:errors][:up]}"

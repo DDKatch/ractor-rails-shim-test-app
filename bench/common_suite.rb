@@ -84,14 +84,30 @@ class CommonSurfaceSuite < Minitest::Test
     @signin_path
   end
 
+  # Two seeded variants of the benchmark user exist: the Rails harness
+  # user (bench.rb's ensure_user -> Devise digest of "password") and the
+  # spinel seed (bench/seed_spinel_pg.sql -> bcrypt digest of "password123").
+  # A failed sign-in surfaces as 422 (Devise FailureApp#recall re-renders
+  # the form and rewrites the status to responder.error_status), so the
+  # suite re-dances per password until one redirects.
+  SUITE_PASSWORDS = (ENV["COMMON_SUITE_PASSWORDS"]&.split(",") ||
+                     ["password", "password123"]).freeze
+
   def sign_in
-    res = get(signin_path)
-    token = csrf_token_from(res.body)
-    flunk "no sign-in CSRF token on #{signin_path}" unless token
-    res2 = post(signin_path, "authenticity_token" => token,
-                            "user[email]" => "signin@test.com",
-                            "user[password]" => "password123")
-    assert_equal "302", res2.code, "sign-in POST did not redirect (got #{res2.code})"
+    res2 = nil
+    SUITE_PASSWORDS.each do |pw|
+      res = get(signin_path)
+      token = csrf_token_from(res.body)
+      flunk "no sign-in CSRF token on #{signin_path}" unless token
+      res2 = post(signin_path, "authenticity_token" => token,
+                              "user[email]" => "signin@test.com",
+                              "user[password]" => pw)
+      # Devise 5.0 redirects the successful sign-in POST with 303 (See Other,
+      # responder.redirect_status); the spinel build answers 302.
+      break if res2.code.start_with?("3")
+    end
+    assert_includes %w[302 303], res2.code,
+                 "sign-in POST did not redirect (got #{res2.code}; tried #{SUITE_PASSWORDS.join(', ')})"
     res2
   end
 
