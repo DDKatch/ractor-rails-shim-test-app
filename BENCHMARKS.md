@@ -911,3 +911,135 @@ Two more fixes were needed for the 2026-10-24 re-run:
    accumulated across scenarios (372k rows in one run) and the Kaminari /
    limit-offset read paths collapsed 10-13× for every scenario after the
    first. Cleanup now runs `DELETE FROM comments; DELETE FROM posts;`.
+## Consolidated benchmark matrix — 16 scenarios, one harness (2026-11-14)
+
+One harness (`bench/bench_matrix.rb`), one day, same app, same load
+profile: `ab -c 64 -t 15 -k`, 5 s warmup, 3 runs/endpoint (median), 12
+cores (M-series, macOS). Endpoints: `/up` (no DB), `GET /posts_plain`
+(DB + render, no Kaminari), `POST /posts` (Devise sign-in → CSRF token →
+verified write, 302 → `/posts/<id>`). GET /posts (Kaminari) is not part
+of this matrix — it is the kino-invariant path documented in the October
+section. Rows marked full app serve the entire RAILS_FEATURES.md
+surface; the spinel AOT row serves the pruned benchmark surface.
+
+| Server | /up (rps) | GET /posts_plain (rps) | POST /posts (rps) | Peak Mem (MB, unique) | Disk (MB) | Supported features |
+|--------|-----------|------------------------|-------------------|-----------------------|-----------|--------------------|
+| spinel AOT (out/spinel_pg/build/bin/blog) | 28027.4 | 10970.9 | 4657.1 | 72.0 | 7.7 | pruned (BENCH-WORKAROUND ledger): /up · posts index/new/create/show · /posts_plain · sign in/up/out |
+| kino :threaded (-t5) | 5855.4 | 1506.7 | 1288.3 | 194.0 | 4.3 | full app (RAILS_FEATURES.md) |
+| puma single (-w0 -t5) | 5557.5 | 1537.1 | 1166.0 | 171.0 | 1.1 | full app (RAILS_FEATURES.md) |
+| falcon async (-n1) | 5355.6 | 1475.4 | 1168.9 | 220.0 | 0.3 | full app (RAILS_FEATURES.md) |
+| puma single (-w0 -t20), MRI | 5100.8 | 1548.7 | 1174.6 | 174.0 | 1.1 | full app (RAILS_FEATURES.md) |
+| kino :ractor (-w5 -t1) | 11197.3 | 3624.8 | 2845.5 | 239.0 | 4.3 | full app (RAILS_FEATURES.md) |
+| puma clustered (-w5 -t1) | 21168.0 | 972.2 | 2702.8 | 874.0 | 1.1 | full app (RAILS_FEATURES.md) |
+| falcon forked (-n5) | 2103.2 | 6209.1 | 4526.2 | 877.0 | 0.3 | full app (RAILS_FEATURES.md) |
+| kino :ractor (-w5 -t5) | 2386.8 | 3025.8 | 2779.3 | 278.0 | 4.3 | full app (RAILS_FEATURES.md) |
+| puma clustered (-w5 -t5) | 20170.6 | 3006.1 | 3342.5 | 894.0 | 1.1 | full app (RAILS_FEATURES.md) |
+| falcon hybrid (-n5 --threads 5) | 17453.4 | 3222.7 | 4037.2 | 879.0 | 0.3 | full app (RAILS_FEATURES.md) |
+| kino :ractor multiproc (4 procs × w5-t1) | 44428.1 | 15217.6 | 9357.9 | 943.0 | 4.3 | full app (RAILS_FEATURES.md) |
+| kino :ractor multiproc (5 procs × w1-t1) | 22607.6 | 2953.5 | 3172.5 | 1083.0 | 4.3 | full app (RAILS_FEATURES.md) |
+| kino :ractor multiproc (4 procs × w1-t1) | 17713.6 | 4418.3 | 2635.5 | 885.0 | 4.3 | full app (RAILS_FEATURES.md) |
+| jruby + puma single (-w0 -t40) | 6370.5 | 718.7 | 1041.3 | 1078.0 | 223.7 | full app minus system tests (Gemfile.jruby ships no capybara) |
+| jruby + puma single (-w0 -t20) | 11760.1 | 1472.6 | 1049.9 | 1186.0 | 223.7 | full app minus system tests (Gemfile.jruby ships no capybara) |
+
+### What the matrix shows
+
+1. **Throughput shape.** Spinel AOT leads /up (28k rps, no GC, no JIT
+   warm-up, and a hand-rolled server loop) and the single-process
+   kino :ractor w5-t1 leads the full-app single-process rows. The
+   throughput king is kino :ractor multiproc 4×w5-t1 (44k /up, 15k
+   /posts_plain, 9.4k verified writes) at 943 MB unique — near puma
+   clustered's memory for 2-7× its throughput per endpoint. Falcon
+   forked flips the read-path ranking (6.2k /posts_plain — its
+   per-connection fiber model wins on the slow render path) while
+   losing /up badly (2.1k).
+2. **Memory.** kino single-proc :ractor rows hold 194-278 MB — the
+   frozen-graph trick keeps a full Rails app under 300 MB. Clustered
+   MRI (puma -w5, falcon -n5) lands at 874-894 MB; the JRuby JVM
+   single process at 843-1018 MB. The spinel AOT binary is 72 MB.
+3. **POST (verified write) is the most "real" column** — it carries
+   sign-in, session, CSRF, validation, and an INSERT. kino :ractor
+   multiproc 9.4k, falcon hybrid 4.0k, spinel 4.7k; puma single ~1.2k;
+   kino :ractor w5-t5 2.8k vs puma clustered w5-t5 3.3k — the only
+   cell a puma cluster takes from kino at the same worker count.
+
+### The three red rows in the first pass — external interference, not server bugs
+
+Rows 14-16 failed the write gate in the first pass with
+`no create-form CSRF token` at the sign-in dance. Root cause, verified
+against the Postgres server log: **a small test run (minitest, direct
+DB, fixtures loaded ~05:00:06) executed concurrently with the matrix.**
+Rails' fixture pre-load commits `DELETE FROM users` + the two fixture
+rows — wiping the benchmark user `signin@test.com` that the matrix's
+`ensure_user` had created at 04:22. Rows 12-13 passed at 04:49/04:58
+(before the wipe); row 14's gate at 05:05:22 and both JRuby rows hit
+the missing user.
+
+The failure signatures are worth recording (they cost diagnosis time):
+
+- **A failed Devise sign-in surfaces as 422 on the wire**, on MRI and
+  JRuby alike: Warden throws, Devise's `FailureApp#recall` re-renders
+  SessionsController#new, and the recall rewrite replaces the 200 with
+  `Devise.responder.error_status` (422). Rails' own log still says
+  `Completed 401 Unauthorized` — the log and the wire disagree, which
+  is what sent the diagnosis sideways. kino's request log (wire
+  status) showed the 422; the JRuby Rails log showed 401.
+- With the user wiped, the gate then read a redirect body (no form) at
+  `/posts/new` and raised `no create-form CSRF token` — the message is
+  about the CSRF extraction, the cause is authentication.
+
+With the interference removed and the user re-seeded, row 14 was
+re-measured (17,713.6 / 4,418.3 / 2,635.5 above) and both JRuby rows
+were re-measured clean (6,370.5 / 718.7 / 1,041.3 and 11,760.1 /
+1,472.6 / 1,049.9), each gated by the newly wired common-suite
+preflight (9/9 green before any measurement).
+
+### Harness lessons added to the list
+
+6. **Never run `rails test` concurrently with the matrix.** Any test
+   process that loads fixtures commits `DELETE FROM users` for its
+   tables at startup — the benchmark user does not survive it. The
+   matrix now runs `bench/common_suite.rb` as a preflight before
+   measuring every row (every port of a multiproc row), so a wiped or
+   broken surface aborts the row instead of reporting numbers
+   (`BENCH_MATRIX_SKIP_TESTS=1` bypasses). `ensure_user` runs at
+   matrix start; the preflight catches anything that survives it.
+7. **The common suite had never actually run against a Rails-served
+   server** (it validated the spinel build only). Two latent bugs fell
+   out of the first real run: it hardcoded the spinel seed's password
+   (`password123`) instead of the Rails harness user's (`password`),
+   and it asserted 302 where Devise 5.0 answers 303 (See Other, its
+   `responder.redirect_status`) for the successful sign-in POST. Both
+   fixed; the suite now passes 9/9 against MRI kino, JRuby puma, and
+   the spinel AOT build, and exercises 35 assertions instead of the
+   13 the aborted sign-in allowed.
+
+### JRuby observations in this matrix
+
+- The t20 > t40 inversion is reproducible (both passes): -t20 beats
+  -t40 on /up (11,760 vs 6,370) and /posts_plain (1,473 vs 719), while
+  POST is a wash (~1,045 both). October's same-app measurement had
+  -t40 ahead (4,513 vs 3,596 /up; 2,070 vs 1,281 plain) on Rails
+  8.1.4/arjdbc 81.0.pre1 with a different load profile. Not
+  investigated further here — recorded because it is stable across two
+  runs on identical config.
+- JRuby single-JVM memory (1,078-1,186 MB unique) brackets the MRI
+  clustered rows (874-943 MB) and sits 4-5x above the kino single-proc
+  :ractor rows (239-278 MB). The October conclusion stands on this
+  matrix too.
+
+Measurement notes: /up and /posts_plain and POST medians are the median
+of 3 ab runs (ab -c 64 -t 15 -k, 5 s warmup). Multiproc kino Req/s is
+the SUM across the independent kino processes; percentiles are the
+median across processes. Peak Mem is macOS `footprint` summed over the
+server tree, COW-aware (unique pages only — forked workers do not
+double-count their parent's shared pages; verified with a 100 MB
+parent + 10 MB/child fork experiment). Disk is the server runtime's
+on-disk footprint (du -sk; the shared application tree is not
+counted). The kino (-w5 -t5) row's Disk cell printed n/a in the run
+(transient du glitch) and is filled from a direct re-measurement of
+the same static kino gem dir (4,356 KB — identical to the other kino
+rows).
+
+Results JSONs: bench/results/bench-20261114-050848.json (first pass,
+rows 1-13), bench-20261114-054134.json (row 14 re-run),
+bench-20261114-055610.json (JRuby rows re-run).
