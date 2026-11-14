@@ -11,7 +11,7 @@ class AuditLogTest < ActiveSupport::TestCase
     )
     assert_equal true, log.reload.metadata["depth"]["nested"]
 
-    found = AuditLog.where("metadata @> ?", { tag: stamp }.to_json)
+    found = AuditLog.where("metadata @> ?::jsonb", { tag: stamp }.to_json)
     assert_equal 1, found.count
   end
 

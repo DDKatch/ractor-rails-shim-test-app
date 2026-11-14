@@ -1,5 +1,13 @@
 # frozen_string_literal: true
 
+# Ractor-only: this test boots a kino :ractor server (frozen :ractor worker
+# graph). kino's :ractor mode is MRI-only — JRuby has no Ractors — so the
+# whole file is skipped there.
+if defined?(JRUBY_VERSION)
+  warn "root_load_test: skipped on JRuby (kino :ractor is MRI-only)"
+  return
+end
+
 require "test_helper"
 require "net/http"
 require "uri"

@@ -32,7 +32,7 @@ class AuditArchiveTest < ActiveSupport::TestCase
     stamp = SecureRandom.hex(2)
     AuditArchive.create!(label: "jsonb #{stamp}", payload: { "tag" => stamp, "n" => 1 })
 
-    found = AuditArchive.where("payload @> ?", { tag: stamp }.to_json)
+    found = AuditArchive.where("payload @> ?::jsonb", { tag: stamp }.to_json)
     assert_equal 1, found.count
     assert_equal 1, found.first.payload["n"]
   end

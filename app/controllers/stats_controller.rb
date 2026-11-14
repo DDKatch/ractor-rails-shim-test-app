@@ -288,8 +288,10 @@ class StatsController < ApplicationController
       pool_class: pool.class.name,
       count1: c1,
       count2: c2,
-      main_ractor: Ractor.main?,
-      ractor_id: Ractor.current.object_id
+      # Ractor introspection is YARV-only — JRuby has no Ractor constant,
+      # and the route walk runs this probe on every runtime.
+      main_ractor: defined?(Ractor) ? Ractor.main? : false,
+      ractor_id: defined?(Ractor) ? Ractor.current.object_id : 0
     }
   rescue => e
     render json: {

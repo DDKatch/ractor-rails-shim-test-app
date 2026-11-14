@@ -468,7 +468,7 @@ class FeaturesController < ApplicationController
       payload: { "tag" => stamp, "n" => 1 }
     )
 
-    found = AuditArchive.where("payload @> ?", { tag: stamp }.to_json)
+    found = AuditArchive.where("payload @> ?::jsonb", { tag: stamp }.to_json)
     found_count = found.count
 
     check_violation = false
@@ -485,7 +485,7 @@ class FeaturesController < ApplicationController
     log = AuditLog.create!(action: "audit probe",
                            metadata: { "tag" => stamp },
                            trace_ids: [ "abc", stamp ])
-    log_jsonb_count = AuditLog.where("metadata @> ?", { tag: stamp }.to_json).count
+    log_jsonb_count = AuditLog.where("metadata @> ?::jsonb", { tag: stamp }.to_json).count
     log_array_count = AuditLog.where("? = ANY(trace_ids)", stamp).count
     log.destroy!
 
