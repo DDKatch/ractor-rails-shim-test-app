@@ -26,7 +26,7 @@ gem "kaminari", "~> 1.3"
 # gem"). The app attaches avatars, so keep the transformer available.
 # image_processing 2.x no longer bundles MiniMagick: the mini_magick gem must
 # be declared explicitly (Gemfile requirement of ImageProcessing::MiniMagick).
-gem "image_processing", "~> 2.2"
+gem "image_processing", "~> 2.3"
 gem "mini_magick", "~> 5.4"
 gem "tzinfo-data", platforms: %i[ windows jruby ]
 gem "msgpack", ">= 1.7.0"
