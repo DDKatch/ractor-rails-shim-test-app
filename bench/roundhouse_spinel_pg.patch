@@ -1,0 +1,179 @@
+diff --git a/src/project.rs b/src/project.rs
+index 0c35722..ca4c959 100644
+--- a/src/project.rs
++++ b/src/project.rs
+@@ -2961,13 +2961,24 @@ fn target_files_inner(
+     let files = crate::timings::phase(format_args!("emit {}: assemble", target.as_str()), || crate::runtime_loader::with_app_locales(app, || match target {
+         BuildTarget::Blog => blog_files(fixture),
+         BuildTarget::Futamura => futamura_files(fixture),
+-        BuildTarget::Spinel => spinel_files_with_source_markers(app, fixture, param_binds).and_then(|(mut files, _)| {
+-            spinel_relation_model_handle(&mut files)?;
+-            widen_spinel_hash_config_arrays(&mut files);
+-            let mut files = spin_shape(files)?;
+-            apply_spinel_int_overflow(&mut files, app);
+-            Ok(files)
+-        }),
++        BuildTarget::Spinel => {
++            let dialect = crate::emit::shared::schema_sql::Dialect::for_app(app);
++            dialect
++                .scope(|| spinel_files_with_source_markers(app, fixture, param_binds && dialect == crate::emit::shared::schema_sql::Dialect::Sqlite))
++                .and_then(|(mut files, _)| {
++                    if dialect == crate::emit::shared::schema_sql::Dialect::Postgres {
++                        apply_spinel_postgresql_tree(&mut files, app)?;
++                    }
++                    spinel_relation_model_handle(&mut files)?;
++                    widen_spinel_hash_config_arrays(&mut files);
++                    let mut files = spin_shape(files)?;
++                    if dialect == crate::emit::shared::schema_sql::Dialect::Postgres {
++                        apply_spinel_postgresql_manifest(&mut files)?;
++                    }
++                    apply_spinel_int_overflow(&mut files, app);
++                    Ok(files)
++                })
++        },
+         // The ruby family gets the bundled-library requires too: the
+         // table used to live inside `spin_shape` and so reached only
+         // the spinel tree, which cost campfire two test files on a
+@@ -5318,6 +5329,142 @@ end\n";
+     Ok(())
+ }
+ 
++/// The Spinel tree of an app whose primary database is PostgreSQL
++/// (`Dialect::for_app`); the SQL in it — `config/schema.rb` and every
++/// lowered query — was rendered for PostgreSQL by the same emit, because
++/// the caller ran the whole `spinel_files` pass inside
++/// `Dialect::scope(dialect)`.
++///
++/// The runtime swap mirrors [`apply_postgresql_tree`], with three deltas
++/// for the AOT lane:
++///
++///   * the pure spinel-Ruby `pg_driver.rb` (sp_net sockets, no libpq,
++///     no libpq's `PG*` variables) stays as the file named
++///     `runtime/pg_driver.rb` — CRuby's gem-backed `pg_driver_cruby.rb`
++///     is the thing the SQLite spinel tree carries for its own dev loop
++///     and is dropped here;
++///   * `test/test_helper.rb` takes the same DATABASE_URL patch when its
++///     SQLite text matches (a best effort, the tree's developer loop,
++///     not its benchmark lane);
++///   * `spin.toml` gains `pg` as a spin dependency, so `spin build`
++///     fetches "spinel-pg" and puts it on every compile's `-I`. The
++///     same `git` + `ref` tag form roundhouse already emits for bcrypt
++///     and ruby-vips; `ref` takes a branch or tag, never a commit SHA
++///     (`git clone --branch <sha>` fails), and `v0.2.0` is byte-identical
++///     to the commit CI pins (`SPINEL_PG_SHA` in `.github/workflows/
++///     ci.yml`).
++fn apply_spinel_postgresql_tree(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
++    if !app.sql_functions.is_empty() {
++        // Same refusal apply_postgresql_tree issues for the Ruby tree.
++        let names = app.sql_functions.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
++        let message = format!(
++            "the primary database is postgresql, and the app registers SQLite functions ({names}), which PostgreSQL \
++             has no equivalent of; not substituted"
++        );
++        let diagnostic = crate::diagnostic::Diagnostic::unsupported(
++            crate::span::Span::synthetic(),
++            Some(crate::ident::Symbol::from("ruby")),
++            "sqlite_functions",
++            message,
++        );
++        let refusal = diagnostic.message.clone();
++        emit::diagnostics::push(diagnostic);
++        return Err(refusal);
++    }
++    let take = |files: &mut Vec<(String, String)>, path: &str| -> Result<String, String> {
++        let at = files.iter().position(|(p, _)| p == path).ok_or_else(|| format!("PostgreSQL spinel tree: {path} not found"))?;
++        Ok(files.remove(at).1)
++    };
++    let db_pg = take(files, "runtime/db_pg.rb")?;
++    // The SQLite FFI shim under `runtime/db.rb` is replaced by the
++    // PostgreSQL one; the CRuby gem variants are only in the tree for
++    // `ruby -Itest test/…` of the SQLite shape and are dropped.
++    files.retain(|(p, _)| !matches!(p.as_str(), "runtime/db.rb" | "runtime/db_cruby.rb" | "runtime/pg_driver_cruby.rb" | "Gemfile.lock"));
++    files.push(("runtime/db.rb".to_string(), db_pg));
++
++    // The tree's Gemfile serves its CRuby `bundle exec rspec` loop; same
++    // swap the Ruby tree's apply_postgresql_tree writes.
++    let gemfile = files.iter_mut().find(|(p, _)| p == "Gemfile").ok_or("PostgreSQL spinel tree: Gemfile not found")?;
++    if !gemfile.1.contains("gem \"sqlite3\"") {
++        return Err("PostgreSQL spinel tree: expected `gem \"sqlite3\"` in the scaffold Gemfile".to_string());
++    }
++    gemfile.1 = gemfile.1.replace("gem \"sqlite3\"", "gem \"pg\"");
++
++    const SERVER_SQLITE: &str = "    db_path = ENV[\"BLOG_DB\"]\n    (!db_path.nil? && !db_path.empty?) ? db_path : \"storage/development.sqlite3\"\n";
++    const SERVER_POSTGRESQL: &str = "    # PostgreSQL: the server DATABASE_URL names, else libpq's PG*\n    # variables (apply_spinel_postgresql_tree).\n    path = ENV.fetch(\"DATABASE_URL\", \"\")\n";
++    let main = files.iter_mut().find(|(p, _)| p == "main.rb").ok_or("PostgreSQL spinel tree: main.rb not found")?;
++    if !main.1.contains(SERVER_SQLITE) {
++        let window = main.1.find("default_db_path").map(|at| main.1[at..].chars().take(220).collect::<String>()).unwrap_or_else(|| main.1.chars().take(200).collect());
++        return Err(format!("PostgreSQL spinel tree: main.rb's database path no longer matches; got: {window:?}"));
++    }
++    main.1 = main.1.replace(SERVER_SQLITE, SERVER_POSTGRESQL);
++
++    // The usage banner prints the SQLite default verbatim.
++    const USAGE_SQLITE: &str = "    puts \"  SQLite file: BLOG_DB env (default storage/development.sqlite3)\"\n";
++    const USAGE_POSTGRESQL: &str = "    puts \"  Database: the DATABASE_URL env names (PostgreSQL)\"\n";
++    if main.1.contains(USAGE_SQLITE) {
++        main.1 = main.1.replace(USAGE_SQLITE, USAGE_POSTGRESQL);
++    }
++
++    // The tree's own test/dev loop connects like the Ruby tree's.
++    const TEST_SQLITE: &str = "Db.configure(_test_db_path)\n";
++    const TEST_POSTGRESQL: &str = "# PostgreSQL (apply_spinel_postgresql_tree): the server DATABASE_URL names,\n\
++# else libpq's PG* variables, in a schema of this test process's own,\n\
++# created here and dropped when its tests are done: after Minitest's\n\
++# run for a file that autoruns it (whose at_exit would otherwise come\n\
++# after this one), else at exit. search_path rides PGOPTIONS, so\n\
++# every connection of the pool resolves the tables to it. The pid comes\n\
++# first, so cutting a long file name to PostgreSQL's 63 bytes keeps it.\n\
++_test_schema = (\"rh_test_\" + Process.pid.to_s + \"_\" + File.basename($0, \".rb\").gsub(/[^a-z0-9_]/, \"_\"))[0, 63]\n\
++ENV[\"PGOPTIONS\"] = \"-c search_path=\" + _test_schema\n\
++Db.configure(ENV.fetch(\"DATABASE_URL\", \"\"))\n\
++Db.exec(\"DROP SCHEMA IF EXISTS \" + _test_schema + \" CASCADE\")\n\
++Db.exec(\"CREATE SCHEMA \" + _test_schema)\n\
++_drop_test_schema = -> { Db.exec(\"DROP SCHEMA IF EXISTS \" + _test_schema + \" CASCADE\") }\n\
++if defined?(Minitest) && Minitest.respond_to?(:after_run)\n  \
++Minitest.after_run(&_drop_test_schema)\n\
++else\n  \
++at_exit(&_drop_test_schema)\n\
++end\n";
++    if let Some(helper) = files.iter_mut().find(|(p, _)| p == "test/test_helper.rb")
++        && helper.1.contains(TEST_SQLITE)
++    {
++        helper.1 = helper.1.replace(TEST_SQLITE, TEST_POSTGRESQL);
++    }
++
++    Ok(())
++}
++
++/// The `pg` spin dependency, added to `spin.toml` after `spin_shape` —
++/// that pass writes the package manifest, so a dependency added before
++/// it is lost (`spin.toml not found` / silently dropped `pg`). Form and
++/// version rationale in `apply_spinel_postgresql_tree`'s doc comment.
++fn apply_spinel_postgresql_manifest(files: &mut Vec<(String, String)>) -> Result<(), String> {
++    const SPINEL_PG_REF: &str = "v0.2.0";
++    const SPINEL_PG_URL: &str = "https://github.com/roundhouse-rb/spinel-pg";
++    let spin_toml = files.iter_mut().find(|(p, _)| p == "spin.toml").ok_or("PostgreSQL spinel tree: spin.toml not found")?;
++    if spin_toml.1.contains("pg = {") {
++        return Err("PostgreSQL spinel tree: spin.toml already lists a `pg` dependency".to_string());
++    }
++    let dep = format!("pg = {{ git = \"{}\", ref = \"{}\" }}", SPINEL_PG_URL, SPINEL_PG_REF);
++    // Match the section header as a whole line; it also appears in the
++    // manifest's prose comments (the [dependencies] example there).
++    match spin_toml.1.find("\n[dependencies]\n") {
++        Some(at) => {
++            let header = at + 1; // skip the \n that the match pattern includes
++            let line_end = spin_toml.1[header..].find('\n').map(|n| header + n + 1).unwrap_or(spin_toml.1.len());
++            spin_toml.1.insert_str(line_end, &format!("{dep}\n"));
++        }
++        None => {
++            spin_toml.1.push_str("\n[dependencies]\n");
++            spin_toml.1.push_str(&dep);
++            spin_toml.1.push('\n');
++        }
++    }
++
++    Ok(())
++}
++
+ /// The JRuby tree's Gemfile: the committed scaffold Gemfile is MRI-only
+ /// (`gem "sqlite3"`, a C extension with no JRuby build), so its frozen
+ /// lock stays valid for the CRuby/Spinel toolchain jobs. The JRuby tree
