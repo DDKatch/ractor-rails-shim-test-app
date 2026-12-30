@@ -247,6 +247,12 @@ are not loaded by Rails and are not required to run the app or benchmarks.
 
 | File | Purpose |
 |------|---------|
+| `bench/bench_spinel.sh`, `bench/bench_spinel.rb` | Benchmark harness for the roundhouse/Spinel AOT build (`out/spinel/build/bin/blog`): same 4-endpoint protocol as `bench.rb`. Results and methodology in [`BENCHMARKS_SPINEL.md`](./BENCHMARKS_SPINEL.md). |
+| `bench/bench_spinel_pg.sh` | Benchmark harness for the Spinel **PostgreSQL** build (`out/spinel_pg/build/bin/blog`): same protocol, with a real bcrypt sign-in session drawn from the seeded user (Devise-parity write path). |
+| `bench/seed_spinel.sql` | Seeds the Spinel build's SQLite DB (1 user + 50 posts, mirrors the Rails harness's bench user). |
+| `bench/seed_spinel_pg.sql` | Seeds the Spinel PostgreSQL build's DB (1 bcrypt user + 50 posts; the digest comes from the app's own Devise/BCrypt stack). |
+| `bench/roundhouse_spinel_pg.patch` | Local patch to roundhouse (master, 2026-10-31) wiring the PostgreSQL tree into the `--target spinel` lane (`apply_spinel_postgresql_tree` + `apply_spinel_postgresql_manifest`; upstream covers PG only on the `Ruby` target). Apply with `git apply` in the roundhouse clone, `cargo build --release`. |
+| `BENCHMARKS_SPINEL.md` | Spinel AOT vs Rails servers on this box (2026-10-31): the SQLite lane and the PostgreSQL lane (same-engine control), methodology and workarounds ledger. |
 | `kino.rb` | kino server configuration (worker/thread counts). Passed to kino via `-C kino.rb` from `config_ractor.ru`. Not a Rails file. |
 | `verify_blockers.rb` | Boots the app in `:ractor` mode and checks key endpoints (`/up` → 200, `Post.count`, Devise routes) as a quick smoke test that the shim works outside the test framework.
 | `load_root.rb` | Deliberate **load-test reproducer**. Hits a *running* server's `/` with configurable concurrency/duration to reproduce ractor-worker connection errors the in-process Minitest cannot. Run against a live server (e.g. `kino -m ractor`); usage is printed in the file. |
