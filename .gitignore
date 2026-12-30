@@ -78,3 +78,6 @@ config/credentials.yml.enc
 
 # ActiveStorage disk service writes blobs here in :ractor (production) mode
 /storage/
+
+# Roundhouse/Spinel generated build trees.
+/out/
